@@ -27,13 +27,14 @@
       - 重复运行安全：已打过补丁的文件会被识别为"跳过"，不会重复破坏。
 
     使用方法：先正常安装官方 UU远程，然后右键本脚本 -> 以管理员身份运行。
-    恢复原版：.\UURemoteDisableUpdate.ps1 -Restore
+    运行后进入交互菜单，选 1 一键禁用、选 2 一键恢复，全程分步提示，不需要记参数。
+    也可以用远程一键命令（见 Invoke-UURemote.ps1）。
 
 .PARAMETER InstallDir
     手动指定安装目录（内含 GameViewer.exe）。不给则自动探测。
 
 .PARAMETER Restore
-    还原模式：用各文件的 .bak 备份覆盖回去（不删除 .bak，可反复还原）。
+    自动化模式：直接执行"恢复官方原版"（不进入菜单）。
 
 .PARAMETER DryRun
     只做第一阶段的分析并退出，既不写文件，也不询问确认。
@@ -116,6 +117,20 @@
       17. DryRun 并入正式流程：默认行为变为"阶段1 分析（不写任何文件）-> 显示计划
           -> 询问确认 -> 阶段2 执行"。取消则一个字节都不改。-DryRun 只跑阶段1，
           -Yes 跳过询问。还原模式同样先分析后确认。
+
+    v5 变更：
+      18. 改为交互菜单驱动，不再需要记参数：
+            1) 一键禁用（自动定位 -> 校验 7/7 -> 预演 -> 备份 -> 执行 -> 校验）
+            2) 一键恢复（用 .bak 还原）
+            3) 仅预演（只读）
+            4) 更换/手工指定安装目录
+            5) 未提权时可一键以管理员身份重启
+          -- 每一步都有 [1/5] 之类的分步提示，出错给可操作的中文建议。
+      19. 所有错误都转成人话提示（目录找不到、文件被占用、权限不足、没有备份、
+          目标文件不全、GitHub 不可达等），不再直接抛异常堆栈。
+      20. 交互路径不再调用 exit，避免通过 irm|iex 运行时把用户的窗口关掉；
+          只有作为 .ps1 文件运行结束时才 exit 传递退出码。
+      21. 带 -Yes / -DryRun / -Restore 时仍走原来的非交互批量模式，兼容自动化。
 
     免责：本脚本修改厂商已签名程序，会使数字签名失效，并切断官方更新通道，
     可能导致漏掉安全修复，亦可能违反用户协议。请自行评估后使用。
@@ -565,6 +580,7 @@ function Find-InstallDirByScan {
 }
 
 function Find-InstallDir {
+    param([switch]$NoPrompt)
     # 把所有来源的候选目录汇总去重，再按"命中目标文件数"打分择优。
     # 这样同一份安装同时暴露父目录和 bin 子目录时，会选内容更完整的那个。
     $cands = New-Object System.Collections.ArrayList
@@ -693,6 +709,10 @@ function Find-InstallDir {
     }
 
     # H. 询问用户
+    if ($NoPrompt) {
+        Write-Warn "没有自动找到满足 7/7 的安装目录。可用菜单 4) 手工指定。"
+        return $null
+    }
     Write-Warn "没有自动找到满足 7/7 的安装目录。已尝试：$($statParts -join '、')、目录扫描。"
     while ($true) {
         Write-Note "请把安装目录粘贴进来（例如 C:\Program Files\Netease\GameViewer\bin），直接回车退出："
@@ -724,22 +744,59 @@ function Find-InstallDir {
 }
 
 # ---------------- 停 / 起 目标服务与进程 ----------------
+function Test-DirRelated {
+    # 判断两个目录是否属于同一套安装（相等，或互为父子）
+    param([string]$A, [string]$B)
+
+    if (-not $A -or -not $B) { return $false }
+    $a = $A.TrimEnd('\')
+    $b = $B.TrimEnd('\')
+    if ((-not $a) -or (-not $b)) { return $false }
+    if ([string]::Equals($a, $b, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($a.StartsWith($b + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($b.StartsWith($a + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    return $false
+}
+
+function Get-ServiceInstallDir {
+    # 从服务注册表 ImagePath 反推 exe 所在目录
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    $ip = $null
+    try { $ip = (Get-ItemProperty -Path $key -Name "ImagePath" -ErrorAction Stop).ImagePath } catch { return $null }
+    if (-not $ip) { return $null }
+    $raw = [Environment]::ExpandEnvironmentVariables([string]$ip)
+    $m = [regex]::Match($raw, '^\s*"?([A-Za-z]:\\[^"]+?\.exe)')
+    if (-not $m.Success) { return $null }
+    try { return (Split-Path -Parent $m.Groups[1].Value) } catch { return $null }
+}
+
 function Stop-Targets {
     param([string]$Dir)
 
-    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    if ($svc -and $svc.Status -eq "Running") {
-        Write-Note "正在停止服务 $ServiceName ..."
-        try {
-            Stop-Service -Name $ServiceName -Force -ErrorAction Stop
-        } catch {
-            Write-Warn "停止服务失败：$($_.Exception.Message)"
-        }
+    # 只有在目标目录确实是这个服务的安装目录（或位于其下/其父级）时才动服务，
+    # 避免处理 A 目录时把 B 目录那套安装的服务停掉。
+    $svcDir = Get-ServiceInstallDir
+    $touchService = $true
+    if ($Dir -and $svcDir -and -not (Test-DirRelated $svcDir $Dir)) {
+        $touchService = $false
+        Write-Note "服务 $ServiceName 属于另一处安装（$svcDir），跳过服务操作。"
+    }
+
+    if ($touchService) {
         $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -eq "Running") {
-            Write-Warn "服务仍在运行，文件可能被占用，写入有失败风险。"
-        } else {
-            $script:ServiceWasRunning = $true
+            Write-Note "正在停止服务 $ServiceName ..."
+            try {
+                Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+            } catch {
+                Write-Warn "停止服务失败：$($_.Exception.Message)"
+            }
+            $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -eq "Running") {
+                Write-Warn "服务仍在运行，文件可能被占用，写入有失败风险。"
+            } else {
+                $script:ServiceWasRunning = $true
+            }
         }
     }
 
@@ -754,6 +811,10 @@ function Stop-Targets {
 
             if ($normDir -and $procPath -and (-not $procPath.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase))) {
                 Write-Warn "跳过同名但不在安装目录内的进程：$pn（$procPath）"
+                continue
+            }
+            if ($normDir -and (-not $procPath)) {
+                Write-Warn "无法确认进程路径，已跳过：$pn（如需结束请手动操作）"
                 continue
             }
             try {
@@ -987,7 +1048,7 @@ function Get-NumericBlocks {
 
 # ---------------- 打补丁 ----------------
 function Invoke-Patch {
-    param([string]$Dir, [switch]$Preview)
+    param([string]$Dir, [switch]$Preview, [switch]$Quiet, [switch]$NoDetail)
 
     $patched = 0
     $skipped = 0
@@ -998,7 +1059,7 @@ function Invoke-Patch {
     foreach ($file in $TargetFiles) {
         $path = Join-Path $Dir $file
         if (-not (Test-Path -LiteralPath $path)) {
-            Write-Warn "跳过（不存在）：$file"
+            if (-not $Quiet) { Write-Warn "跳过（不存在）：$file" }
             $skipped++
             continue
         }
@@ -1113,13 +1174,15 @@ function Invoke-Patch {
         if (-not $script:RefText -and $texts["FileVersion"]) { $script:RefText = $texts["FileVersion"] }
 
         if ($changes.Count -eq 0) {
-            Write-Warn "跳过（无版本信息可改，或已经是全 9 状态）：$file"
+            if (-not $Quiet) { Write-Warn "跳过（无版本信息可改，或已经是全 9 状态）：$file" }
             $skipped++
             continue
         }
 
-        Write-Note "—— $file"
-        foreach ($c in $changes) { Write-Note "     $c" }
+        if (-not $NoDetail) {
+            Write-Note "—— $file"
+            foreach ($c in $changes) { Write-Note "     $c" }
+        }
         $details += [pscustomobject]@{ File = $file; Changes = @($changes) }
 
         if ($Preview) { $patched++; continue }
@@ -1195,7 +1258,7 @@ function Invoke-Patch {
 
 # ---------------- 还原 ----------------
 function Invoke-Restore {
-    param([string]$Dir, [switch]$Preview)
+    param([string]$Dir, [switch]$Preview, [switch]$Quiet)
 
     $restored = 0
     $skipped = 0
@@ -1207,7 +1270,7 @@ function Invoke-Restore {
         $bak = "$path.bak"
 
         if (-not (Test-Path -LiteralPath $bak)) {
-            Write-Warn "没有备份，跳过：$file"
+            if (-not $Quiet) { Write-Warn "没有备份，跳过：$file" }
             $skipped++
             continue
         }
@@ -1229,7 +1292,7 @@ function Invoke-Restore {
         $curHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         $bakHash = (Get-FileHash -LiteralPath $bak -Algorithm SHA256).Hash
         if ($curHash -eq $bakHash) {
-            Write-Note "已是备份状态，跳过：$file"
+            if (-not $Quiet) { Write-Note "已是备份状态，跳过：$file" }
             $skipped++
             continue
         }
@@ -1256,151 +1319,575 @@ function Invoke-Restore {
     return @{ Restored = $restored; Skipped = $skipped; Failed = $failed; Details = $details }
 }
 
-# ================= 主流程 =================
-# 两阶段执行：
-#   阶段 1（分析）：只读，逐文件算出"会改什么"，不写盘、不停服务、不杀进程
-#   阶段 2（执行）：用户确认后才停服务/杀进程并真正写入
+# ================= 交互界面 =================
+# 设计目标：默认双击/右键运行即进入菜单，不需要记任何参数。
+# 参数仍保留，供自动化（-Yes / -DryRun / -Restore / -InstallDir）使用。
 
-if (-not $SkipAdminCheck) {
-    if (-not (Test-Admin)) {
-        Write-Fail "请右键本脚本，选择「以管理员身份运行」。"
-        Pause-BeforeExit
-        exit 1
+$script:WorkDir = ""
+$script:IsAdmin = $false
+$script:Status = $null
+
+function Write-Title {
+    param([string]$Text)
+    Write-Host ""
+    Write-Host ("=" * 64) -ForegroundColor DarkCyan
+    Write-Host ("  " + $Text) -ForegroundColor Cyan
+    Write-Host ("=" * 64) -ForegroundColor DarkCyan
+}
+
+function Write-Step {
+    param([string]$Index, [string]$Text)
+    Write-Host ""
+    Write-Host ("  [" + $Index + "] ") -ForegroundColor DarkGray -NoNewline
+    Write-Host $Text -ForegroundColor White
+}
+
+function Write-Detail {
+    param([string]$Text)
+    Write-Host ("        " + $Text) -ForegroundColor Gray
+}
+
+function Show-Problem {
+    param([string]$What, [string[]]$Hints)
+    Write-Host ""
+    Write-Host ("  ✗ " + $What) -ForegroundColor Red
+    if ($Hints) {
+        foreach ($h in $Hints) { Write-Host ("    · " + $h) -ForegroundColor Yellow }
     }
 }
 
-if ($Restore) { Write-Note "*** 还原模式：用 .bak 备份恢复官方原版 ***" }
-if ($DryRun) { Write-Note "*** 只分析不执行（-DryRun）：不会写任何文件 ***" }
+function Wait-Continue {
+    param([string]$Prompt = "  按回车返回主菜单…")
+    if ($NoPause) { return }
+    try { Read-Host $Prompt | Out-Null } catch { }
+}
 
-# ---------- 确定安装目录 ----------
-if ($InstallDir) {
-    $InstallDir = "$InstallDir".Trim().Trim('"').Trim()
-    $InstallDir = $InstallDir.TrimEnd('\')
+# ---------------- 状态读取 ----------------
+function Get-TargetState {
+    # 返回 State: Missing / Patched / Pending / NoVersion / Unknown
+    param([string]$Path)
 
-        $missing = @(Get-MissingTargets -Dir $InstallDir)
-    if ($missing.Count -eq $TargetFiles.Count) {
-        Write-Warn "指定的目录里没有任何目标程序，改为自动探测：$InstallDir"
-        $InstallDir = ""
-    } elseif ($missing.Count -gt 0) {
-        Write-Warn ("指定的目录只有 {0}/{1} 个目标文件，缺少：{2}" -f ($TargetFiles.Count - $missing.Count), $TargetFiles.Count, ($missing -join '、'))
-        if (-not $AllowPartial) {
-            if ($Yes) {
-                Write-Fail "已指定 -Yes 但未指定 -AllowPartial：按 7/7 验收标准放弃该目录。"
-                Pause-BeforeExit
-                exit 1
-            }
-            Write-Warn "按验收标准应 7/7 齐全；继续使用该目录请加 -AllowPartial，或先回车改自动探测。"
-            if (-not (Confirm-Action -Question "仍在该目录上继续？")) { $InstallDir = "" }
+    if (-not (Test-Path -LiteralPath $Path)) { return [pscustomobject]@{ State = 'Missing'; Version = '' } }
+
+    $data = $null
+    try { $data = [System.IO.File]::ReadAllBytes($Path) } catch { return [pscustomobject]@{ State = 'Unknown'; Version = '' } }
+
+    $texts = Get-VersionTexts -Data $data
+    $ver = $null
+    if ($texts.FileVersion) { $ver = $texts.FileVersion }
+    elseif ($texts.ProductVersion) { $ver = $texts.ProductVersion }
+
+    if ($ver) {
+        if ($ver -match '^9+(\.9+)+$') { return [pscustomobject]@{ State = 'Patched'; Version = $ver } }
+        return [pscustomobject]@{ State = 'Pending'; Version = $ver }
+    }
+
+    $blocks = @(Get-NumericBlocks -Data $data)
+    if ($blocks.Count -gt 0) {
+        $comps = @(Split-VersionWord -Value $blocks[0].FileMS) + @(Split-VersionWord -Value $blocks[0].FileLS)
+        $allMax = $true
+        foreach ($c in $comps) { if (($c -ne 9) -and ($c -ne 65535)) { $allMax = $false } }
+        if ($allMax) { return [pscustomobject]@{ State = 'Patched'; Version = '(数值)' } }
+        return [pscustomobject]@{ State = 'Pending'; Version = '(数值)' }
+    }
+
+    return [pscustomobject]@{ State = 'NoVersion'; Version = '' }
+}
+
+function Update-Status {
+    param([string]$Dir)
+
+    $st = @{
+        Total = 0; Patched = 0; Pending = 0; NoVersion = 0; Missing = 0; Unknown = 0
+        Items = @()
+    }
+    if ($Dir) {
+        foreach ($f in $TargetFiles) {
+            $r = Get-TargetState -Path (Join-Path $Dir $f)
+            $st[$r.State] = [int]$st[$r.State] + 1
+            $st.Total = [int]$st.Total + 1
+            $st.Items += [pscustomobject]@{ File = $f; State = $r.State; Version = $r.Version }
         }
     }
-}
-if (-not $InstallDir) {
-    Write-Note "正在自动探测 UU远程 安装目录…"
-    $InstallDir = Find-InstallDir
+    $script:Status = $st
+    return $st
 }
 
-if ($null -eq $InstallDir) { $InstallDir = "" }
-$InstallDir = "$InstallDir".Trim().Trim('"').TrimEnd('\')
+# ---------------- 目录解析 ----------------
+function Get-WorkDir {
+    # 已确定就复用；否则自动探测。失败返回 $null（由调用方给友好提示）。
+    if ($script:WorkDir -and (Test-InstallDir $script:WorkDir)) { return $script:WorkDir }
 
-if (-not $InstallDir) {
-    Write-Fail "没有可用的安装目录，已退出。"
-    Pause-BeforeExit
-    exit 1
-}
-
-$missingFinal = @(Get-MissingTargets -Dir $InstallDir)
-if ($missingFinal.Count -eq $TargetFiles.Count) {
-    Write-Fail "安装目录无效，找不到任何目标程序：$InstallDir"
-    Pause-BeforeExit
-    exit 1
-}
-
-Write-Note ("安装目录：{0}" -f $InstallDir)
-if ($missingFinal.Count -gt 0) {
-    Write-Warn ("注意：该目录缺少 {0} 个目标文件（{1}），这些文件会被跳过。" -f $missingFinal.Count, ($missingFinal -join '、'))
-} else {
-    Write-Ok ("目录校验通过：{0}/{0} 个目标文件齐全。" -f $TargetFiles.Count)
-}
-Write-Note ""
-
-$exitCode = 0
-
-# ---------- 阶段 1：分析 ----------
-try {
-    Write-Note "========== 阶段 1/2：分析（不写入任何文件） =========="
-
-    if ($Restore) {
-        $plan = Invoke-Restore -Dir $InstallDir -Preview
-        $pending = $plan.Restored
-    } else {
-        $plan = Invoke-Patch -Dir $InstallDir -Preview
-        $pending = $plan.Patched
-    }
-
-    Write-Note ""
-    Write-Note ("分析结果：待处理 {0} 个，跳过 {1} 个，异常 {2} 个" -f $pending, $plan.Skipped, $plan.Failed)
-    Write-Note ""
-
-    if ($pending -eq 0) {
-        if ($plan.Failed -gt 0) {
-            Write-Warn "没有可执行的改动，且有异常项，请检查上面的提示。"
-            $exitCode = 2
-        } else {
-            Write-Ok "没有需要改动的文件（可能已打过补丁，或本机版本无需处理）。"
+    if ($InstallDir) {
+        $p = "$InstallDir".Trim().Trim('"').TrimEnd('\')
+        if (Test-InstallDir $p) {
+            $script:WorkDir = Get-NormalizedDir $p
+            return $script:WorkDir
         }
-        exit $exitCode
     }
 
-    if ($DryRun) {
-        Write-Warn "已按 -DryRun 停止：以上改动并未执行。去掉 -DryRun 即可进入确认与执行阶段。"
-        exit 0
+    Write-Detail "正在自动探测（App Paths / 服务 / 卸载项 / 厂商键 / 进程 / 常见路径 / 扫描）…"
+    $d = Find-InstallDir -NoPrompt:(-not $script:IsAdmin)
+    if ($d) { $script:WorkDir = $d }
+    return $d
+}
+
+function Set-WorkDirInteractive {
+    Write-Title "④ 更换 / 手工指定安装目录"
+    Write-Host "  直接回车 = 重新自动探测      输入 q = 放弃返回" -ForegroundColor Gray
+
+    $ans = $null
+    try { $ans = Read-Host "  安装目录" } catch { return }
+    if ($null -eq $ans) { return }
+    $ans = "$ans".Trim().Trim('"').TrimEnd('\')
+
+    if ($ans -eq 'q' -or $ans -eq 'Q') { return }
+    if (-not $ans) {
+        $script:WorkDir = ""
+        $d = Find-InstallDir
+        if ($d) {
+            $script:WorkDir = $d
+            Write-Ok ("  已定位：" + $d)
+        }
+        return
     }
 
-    # ---------- 确认 ----------
-    Write-Note "========== 请确认 =========="
-    Write-Note "以上计划会修改 $InstallDir 下的 $pending 个文件，并为其生成 .bak 备份。"
-    Write-Note "注意：这会使数字签名失效，并切断官方更新通道。"
-    $question = "确认执行吗？"
-    if (-not (Confirm-Action -Question $question -AutoYes:$Yes)) {
-        Write-Warn "已取消，未做任何修改。"
-        exit 0
+    if (-not (Test-InstallDir $ans)) {
+        Show-Problem ("这个目录里没有目标程序：" + $ans) @(
+            "请指向包含 GameViewer.exe 的目录，通常是 ...\Netease\GameViewer\bin",
+            "右键地址栏粘贴路径时注意去掉多余引号"
+        )
+        return
     }
+    $script:WorkDir = Get-NormalizedDir $ans
+    Write-Ok ("  已设置为：" + $script:WorkDir)
+}
 
-    # ---------- 阶段 2：执行 ----------
-    Write-Note ""
-    Write-Note "========== 阶段 2/2：执行 =========="
-    Stop-Targets -Dir $InstallDir
-
+function Restart-Elevated {
+    $self = $PSCommandPath
+    if (-not $self) {
+        Show-Problem "当前是内存方式运行（irm | iex），无法自我提权。" @(
+            "请另开一个「以管理员身份运行」的 PowerShell 窗口",
+            "再执行一次远程命令即可（它会自动申请提权）"
+        )
+        return
+    }
     try {
-        if ($Restore) {
-            $r = Invoke-Restore -Dir $InstallDir
-            Write-Note ""
-            Write-Note ("还原完成：成功 {0} 个，跳过 {1} 个，失败 {2} 个。" -f $r.Restored, $r.Skipped, $r.Failed)
-            if ($r.Failed -gt 0) { $exitCode = 2 }
-        } else {
-            $r = Invoke-Patch -Dir $InstallDir
-            Write-Note ""
-            if ($r.Failed -eq 0) {
-                Write-Ok ("完成：{0} 个文件已打补丁，跳过 {1} 个，失败 0 个。" -f $r.Patched, $r.Skipped)
-                Write-Note "现在启动 UU远程，版本号会显示为全 9 的版本，不会再提示强制更新。"
-            } else {
-                Write-Warn ("完成：成功 {0} 个，跳过 {1} 个，失败 {2} 个。请检查上面标红/标黄的行。" -f $r.Patched, $r.Skipped, $r.Failed)
-                $exitCode = 2
-            }
+        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $self + '"'))
+        Write-Ok "  已在新窗口以管理员身份启动，请到新窗口继续操作。"
+    } catch {
+        Show-Problem ("提权失败：" + $_.Exception.Message) @(
+            "可能是在 UAC 弹窗里点了「否」",
+            "也可以手动：右键脚本 → 以管理员身份运行"
+        )
+    }
+}
 
-            $selfName = "UURemoteDisableUpdate.ps1"
-            if ($PSCommandPath) { $selfName = [System.IO.Path]::GetFileName($PSCommandPath) }
-            Write-Note ("恢复方法：.\{0} -Restore" -f $selfName)
-            Write-Note "（也可以退出程序后，把同目录下各文件的 .bak 改回原名）"
+# ---------------- 三项主功能 ----------------
+function Invoke-PatchFlow {
+    Write-Title "① 一键禁用强制更新"
+
+    Write-Step "1/5" "定位 UU远程 安装目录"
+    $dir = Get-WorkDir
+    if (-not $dir) {
+        Show-Problem "没能自动找到 UU远程 安装目录。" @(
+            "确认本机已安装官方 UU远程（脚本找的是 GameViewer.exe）",
+            "以管理员身份运行后重试（注册表/服务信息更完整）",
+            "用菜单 4) 手工指定安装目录，例如 C:\Program Files\Netease\GameViewer\bin"
+        )
+        return
+    }
+    Write-Detail ("目录：" + $dir)
+
+    Write-Step "2/5" "校验目标文件"
+    $missing = @(Get-MissingTargets -Dir $dir)
+    $present = $TargetFiles.Count - $missing.Count
+    if ($present -eq 0) {
+        Show-Problem "这个目录里没有任何目标程序。" @(
+            "可能指向了错误的目录",
+            "用菜单 4) 重新指定，通常应指向 ...\Netease\GameViewer\bin"
+        )
+        return
+    }
+    if ($missing.Count -gt 0) {
+        Show-Problem ("只找到 {0}/{1} 个目标文件，缺少：{2}" -f $present, $TargetFiles.Count, ($missing -join '、')) @(
+            "可能是官方改动了文件构成，不影响已有文件的处理",
+            ("继续只会处理存在的 {0} 个文件，其余跳过" -f $present)
+        )
+        if (-not $AllowPartial) {
+            if (-not (Confirm-Action -Question "  仍要继续吗？")) {
+                Write-Detail "已取消，未做任何修改。"
+                return
+            }
         }
+    } else {
+        Write-Detail ("{0}/{0} 个目标文件齐全" -f $TargetFiles.Count)
+    }
+
+    Write-Step "3/5" "预演分析（只读，不修改任何文件）"
+    $plan = $null
+    try {
+        $plan = Invoke-Patch -Dir $dir -Preview -Quiet
+    } catch {
+        Show-Problem ("分析失败：" + $_.Exception.Message) @(
+            "文件可能被其它程序锁定，先完全退出 UU远程 再试",
+            "确认是管理员身份运行"
+        )
+        return
+    }
+
+    if ($plan.Patched -eq 0) {
+        Write-Detail "分析结果：没有需要改动的文件"
+        Write-Host ""
+        Write-Ok "  当前已经是禁用状态，无需处理。"
+        if ($plan.Failed -gt 0) {
+            Show-Problem ("有 {0} 个文件分析异常" -f $plan.Failed) @(
+                "可先执行菜单 2) 恢复官方原版，或重装 UU远程 后再试"
+            )
+        }
+        return
+    }
+    Write-Detail ("将修改 {0} 个文件，跳过 {1} 个" -f $plan.Patched, $plan.Skipped)
+
+    Write-Step "4/5" "结束相关进程 → 自动备份(.bak) → 写入"
+    $r = $null
+    try {
+        Stop-Targets -Dir $dir
+        $r = Invoke-Patch -Dir $dir -Quiet -NoDetail
+    } catch {
+        Show-Problem ("执行过程中出错：" + $_.Exception.Message) @(
+            "文件被占用：请完全退出 UU远程（含右下角托盘图标）后重试",
+            "写入 Program Files 需要管理员权限",
+            "已改动的文件都留有 .bak，可用菜单 2) 还原"
+        )
+        return
     } finally {
         Start-Targets
     }
-} catch {
-    Write-Fail "执行出错：$($_.Exception.Message)"
-    $exitCode = 1
-} finally {
-    Pause-BeforeExit
+
+    Write-Step "5/5" "校验结果"
+    $st = Update-Status -Dir $dir
+    Write-Detail ("已禁用 {0} 个 / 未处理 {1} 个 / 无版本资源 {2} 个" -f $st.Patched, $st.Pending, $st.NoVersion)
+
+    if ($r -and $r.Failed -gt 0) {
+        Show-Problem ("有 {0} 个文件处理失败（成功 {1} 个）" -f $r.Failed, $r.Patched) @(
+            "多半是文件被占用：完全退出 UU远程 后重跑一次即可",
+            "失败的文件已自动用 .bak 还原，不会留下半成品",
+            "反复失败可用菜单 2) 恢复官方原版后重装客户端"
+        )
+        return
+    }
+
+    Write-Host ""
+    Write-Ok ("  完成：{0} 个文件已改为全 9 版本。" -f $r.Patched)
+    Write-Detail "重新打开 UU远程 就不会再提示强制更新。"
+    Write-Detail "随时可以用菜单 2) 一键恢复官方原版。"
 }
 
-exit $exitCode
+function Invoke-RestoreFlow {
+    Write-Title "② 一键恢复官方原版"
+
+    Write-Step "1/4" "定位 UU远程 安装目录"
+    $dir = Get-WorkDir
+    if (-not $dir) {
+        Show-Problem "没能自动找到 UU远程 安装目录。" @(
+            "用菜单 4) 手工指定安装目录",
+            "或以管理员身份运行后重试"
+        )
+        return
+    }
+    Write-Detail ("目录：" + $dir)
+
+    Write-Step "2/4" "检查备份文件"
+    $withBak = @()
+    foreach ($f in $TargetFiles) {
+        if (Test-Path -LiteralPath (Join-Path $dir ($f + ".bak"))) { $withBak += $f }
+    }
+    if ($withBak.Count -eq 0) {
+        Show-Problem "没有找到任何 .bak 备份，无法恢复。" @(
+            "说明这台机器可能从未打过本补丁，本来就无需恢复",
+            "如果只是想确认状态，可用菜单 3) 预演（只读）"
+        )
+        return
+    }
+    Write-Detail ("可还原 {0} 个文件：{1}" -f $withBak.Count, ($withBak -join '、'))
+
+    Write-Step "3/4" "结束相关进程 → 还原 → 校验"
+    $r = $null
+    try {
+        Stop-Targets -Dir $dir
+        $r = Invoke-Restore -Dir $dir -Quiet
+    } catch {
+        Show-Problem ("还原过程中出错：" + $_.Exception.Message) @(
+            "文件被占用：请完全退出 UU远程 后重试",
+            "需要管理员权限才能写入 Program Files"
+        )
+        return
+    } finally {
+        Start-Targets
+    }
+
+    Write-Step "4/4" "汇总"
+    $st = Update-Status -Dir $dir
+    Write-Detail ("当前状态：已禁用 {0} 个 / 未处理 {1} 个" -f $st.Patched, $st.Pending)
+
+    if ($r -and $r.Failed -gt 0) {
+        Show-Problem ("有 {0} 个文件还原失败" -f $r.Failed) @(
+            "文件被占用是最常见原因，完全退出 UU远程 后再试",
+            "备份没有被删除，可以反复重试"
+        )
+        return
+    }
+
+    Write-Host ""
+    Write-Ok ("  完成：{0} 个文件已还原为官方原版。" -f $r.Restored)
+    Write-Detail "UU远程 可能会提示更新，按正常流程升级即可。"
+}
+
+function Invoke-PlanFlow {
+    Write-Title "③ 仅预演（不修改任何文件）"
+
+    Write-Step "1/3" "定位安装目录"
+    $dir = Get-WorkDir
+    if (-not $dir) {
+        Show-Problem "没能自动找到 UU远程 安装目录。" @("用菜单 4) 手工指定")
+        return
+    }
+    Write-Detail ("目录：" + $dir)
+
+    Write-Step "2/3" "读取当前状态"
+    $st = Update-Status -Dir $dir
+    Write-Host ""
+    foreach ($it in $st.Items) {
+        $label = $it.State
+        $color = "Gray"
+        if ($it.State -eq 'Patched') { $label = "已禁用"; $color = "Green" }
+        elseif ($it.State -eq 'Pending') { $label = "未处理"; $color = "Yellow" }
+        elseif ($it.State -eq 'Missing') { $label = "缺失"; $color = "DarkGray" }
+        elseif ($it.State -eq 'NoVersion') { $label = "无版本资源"; $color = "DarkGray" }
+        Write-Host ("        {0,-24} " -f $it.File) -NoNewline -ForegroundColor Gray
+        Write-Host ("{0,-12}" -f $label) -NoNewline -ForegroundColor $color
+        Write-Host $it.Version -ForegroundColor DarkGray
+    }
+
+    Write-Step "3/3" "预演分析"
+    try {
+        $plan = Invoke-Patch -Dir $dir -Preview -Quiet
+    } catch {
+        Show-Problem ("分析失败：" + $_.Exception.Message) @("文件被占用时先退出 UU远程 再试")
+        return
+    }
+
+    Write-Host ""
+    if ($plan.Patched -eq 0) {
+        Write-Ok "  没有需要改动的文件（已是禁用状态，或本机版本无需处理）。"
+    } else {
+        Write-Ok ("  若执行，将修改 {0} 个文件（跳过 {1} 个）。" -f $plan.Patched, $plan.Skipped)
+        Write-Detail "选择菜单 1) 即可自动备份并执行。"
+    }
+}
+
+# ---------------- 菜单 ----------------
+function Show-Header {
+    Write-Host ""
+    Write-Host "  UU远程 · 去强制更新 / 恢复工具   v5" -ForegroundColor Cyan
+    Write-Host "  纯本地操作：不联网、不上传、只改动安装目录内 7 个文件" -ForegroundColor DarkGray
+    Write-Host ("-" * 64) -ForegroundColor DarkGray
+
+    Write-Host "  权限：" -NoNewline -ForegroundColor Gray
+    if ($script:IsAdmin) {
+        Write-Host "管理员" -ForegroundColor Green -NoNewline
+    } else {
+        Write-Host "未提权（可能无法写入 Program Files）" -ForegroundColor Yellow -NoNewline
+    }
+    Write-Host ""
+
+    Write-Host "  目录：" -NoNewline -ForegroundColor Gray
+    if ($script:WorkDir) {
+        Write-Host $script:WorkDir -ForegroundColor White
+    } else {
+        Write-Host "尚未定位（选择 1/2 会自动探测）" -ForegroundColor DarkGray
+    }
+
+    if ($script:Status -and $script:Status.Total -gt 0) {
+        Write-Host "  状态：" -NoNewline -ForegroundColor Gray
+        Write-Host ("已禁用 " + $script:Status.Patched + " 个") -ForegroundColor Green -NoNewline
+        Write-Host ("  ·  未处理 " + $script:Status.Pending + " 个") -ForegroundColor Yellow -NoNewline
+        if ($script:Status.NoVersion -gt 0) { Write-Host ("  ·  无版本资源 " + $script:Status.NoVersion + " 个") -ForegroundColor DarkGray -NoNewline }
+        if ($script:Status.Missing -gt 0) { Write-Host ("  ·  缺失 " + $script:Status.Missing + " 个") -ForegroundColor DarkGray -NoNewline }
+        Write-Host ""
+    }
+}
+
+function Show-Menu {
+    Write-Host ("-" * 64) -ForegroundColor DarkGray
+    Write-Host "  1) 一键禁用强制更新   （自动定位 → 预演 → 备份 → 执行）" -ForegroundColor White
+    Write-Host "  2) 一键恢复官方原版   （用 .bak 还原）" -ForegroundColor White
+    Write-Host "  3) 仅预演，看看会改什么（不修改任何文件）" -ForegroundColor Gray
+    Write-Host "  4) 更换 / 手工指定安装目录" -ForegroundColor Gray
+    if (-not $script:IsAdmin) {
+        Write-Host "  5) 以管理员身份重新启动本工具" -ForegroundColor Yellow
+    }
+    Write-Host "  0) 退出" -ForegroundColor Gray
+    Write-Host ("-" * 64) -ForegroundColor DarkGray
+}
+
+function Invoke-MainMenu {
+    $script:IsAdmin = Test-Admin
+
+    # 显式指定的目录优先，不被自动探测覆盖
+    if ($InstallDir) {
+        $p0 = "$InstallDir".Trim().Trim('"').TrimEnd('\')
+        if (Test-InstallDir $p0) { $script:WorkDir = Get-NormalizedDir $p0 }
+    }
+
+    if (-not $script:WorkDir) {
+        Write-Note "正在读取当前状态…"
+        $d = $null
+        try { $d = Find-InstallDir -NoPrompt } catch { $d = $null }
+        if ($d) { $script:WorkDir = $d }
+    }
+    Update-Status -Dir $script:WorkDir | Out-Null
+
+    while ($true) {
+        Show-Header
+        Show-Menu
+
+        $choice = $null
+        try { $choice = Read-Host "  请选择" } catch { $choice = "0" }
+        if ($null -eq $choice) { $choice = "0" }
+        $choice = "$choice".Trim()
+
+        if ($choice -eq '0' -or $choice -eq '') {
+            Write-Host ""
+            Write-Note "  已退出，未做任何修改。"
+            return 0
+        }
+
+        switch ($choice) {
+            '1' {
+                Invoke-PatchFlow
+                Wait-Continue
+                Update-Status -Dir $script:WorkDir | Out-Null
+            }
+            '2' {
+                Invoke-RestoreFlow
+                Wait-Continue
+                Update-Status -Dir $script:WorkDir | Out-Null
+            }
+            '3' {
+                Invoke-PlanFlow
+                Wait-Continue
+            }
+            '4' {
+                Set-WorkDirInteractive
+                Update-Status -Dir $script:WorkDir | Out-Null
+                Wait-Continue
+            }
+            '5' {
+                if ($script:IsAdmin) {
+                    Write-Note "  当前已经是管理员身份。"
+                    Wait-Continue
+                } else {
+                    Restart-Elevated
+                    return 0
+                }
+            }
+            default {
+                Write-Warn ("  无效输入：" + $choice + "  请输入 0 - 5")
+                Start-Sleep -Milliseconds 700
+            }
+        }
+    }
+}
+
+# ---------------- 自动化（带参数时走这里，保持旧行为）----------------
+function Invoke-BatchMode {
+    if (-not $SkipAdminCheck -and -not (Test-Admin)) {
+        Write-Fail "请以管理员身份运行（右键 → 以管理员身份运行）。"
+        return 1
+    }
+
+    $dir = ""
+    if ($InstallDir) {
+        $dir = "$InstallDir".Trim().Trim('"').TrimEnd('\')
+        if (-not (Test-InstallDir $dir)) { $dir = "" }
+    }
+    if (-not $dir) { $dir = Find-InstallDir }
+    if ($null -eq $dir) { $dir = "" }
+    if (-not $dir) {
+        Write-Fail "没有可用的安装目录，已退出。"
+        return 1
+    }
+
+    $missing = @(Get-MissingTargets -Dir $dir)
+    if (($missing.Count -gt 0) -and (-not $AllowPartial)) {
+        Write-Warn ("目录缺少 {0} 个目标文件：{1}" -f $missing.Count, ($missing -join '、'))
+    }
+
+    Write-Note ("安装目录：" + $dir)
+
+    if ($Restore) {
+        $plan = Invoke-Restore -Dir $dir -Preview
+    } else {
+        $plan = Invoke-Patch -Dir $dir -Preview
+    }
+
+    $pending = $plan.Patched
+    if ($Restore) { $pending = $plan.Restored }
+
+    Write-Note ""
+    Write-Note ("分析结果：待处理 {0} 个，跳过 {1} 个，异常 {2} 个" -f $pending, $plan.Skipped, $plan.Failed)
+
+    if ($pending -eq 0) {
+        if ($plan.Failed -gt 0) { return 2 }
+        Write-Ok "没有需要改动的文件。"
+        return 0
+    }
+    if ($DryRun) {
+        Write-Warn "已按 -DryRun 停止，以上改动并未执行。"
+        return 0
+    }
+    if (-not (Confirm-Action -Question "  确认执行吗？" -AutoYes:$Yes)) {
+        Write-Warn "已取消，未做任何修改。"
+        return 0
+    }
+
+    Stop-Targets -Dir $dir
+    try {
+        if ($Restore) {
+            $r = Invoke-Restore -Dir $dir
+            Write-Note ("还原完成：成功 {0} 个，跳过 {1} 个，失败 {2} 个。" -f $r.Restored, $r.Skipped, $r.Failed)
+            if ($r.Failed -gt 0) { return 2 }
+            return 0
+        }
+        $r = Invoke-Patch -Dir $dir
+        Write-Note ("完成：成功 {0} 个，跳过 {1} 个，失败 {2} 个。" -f $r.Patched, $r.Skipped, $r.Failed)
+        if ($r.Failed -gt 0) { return 2 }
+        return 0
+    } finally {
+        Start-Targets
+    }
+}
+
+# ================= 入口 =================
+
+$exitCode = 0
+try {
+    if ($Yes -or $DryRun -or $Restore) {
+        $exitCode = Invoke-BatchMode
+    } else {
+        $exitCode = Invoke-MainMenu
+    }
+} catch {
+    Write-Host ""
+    Write-Fail ("发生意外错误：" + $_.Exception.Message)
+    Write-Host "  可以把上面的报错发出来，或先尝试菜单 2) 恢复官方原版。" -ForegroundColor Yellow
+    $exitCode = 1
+} finally {
+    if (-not $NoPause -and $PSCommandPath) {
+        try { Read-Host "  按回车退出" | Out-Null } catch { }
+    }
+}
+
+if ($PSCommandPath) { exit $exitCode }
