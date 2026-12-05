@@ -62,6 +62,8 @@ powershell -ExecutionPolicy Bypass -File $f -DryRun
 - 本机执行策略若为 `Restricted`（Windows 客户端默认），直接 `.\UURemoteDisableUpdate.ps1` 会报
   `cannot be loaded because running scripts is disabled`，改用 `powershell -ExecutionPolicy Bypass -File ...`
   或 `Set-ExecutionPolicy -Scope Process Bypass` 即可；`Invoke-WebRequest` 下载的文件不带 Mark-of-the-Web，无需 `Unblock-File`。
+- 若再套一层引号（`ssh 主机 powershell -Command "..."`、计划任务等），URL 请用**单引号**，
+  否则外层双引号会在传参时被剥掉，命令里只剩裸 URL 而报 `CommandNotFoundException`；复杂场景可直接用 `-EncodedCommand`。
 
 ## 参数
 
