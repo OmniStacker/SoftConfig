@@ -13,6 +13,10 @@
 
 两个脚本最终进入的是**同一个菜单**，`uu.ps1` 只负责「检查环境 → 必要时提权 → 拉取本地版并启动」。
 
+> `uu.ps1` 刻意写成**纯 ASCII、无 BOM、无 param 块**：这样既能 `irm | iex`，也能被另存为文件后直接运行
+> （Windows PowerShell 5.1 会把无 BOM 文件按 ANSI 解码，含中文就会解析失败）。
+> 代价是它的几行状态提示是英文的 —— 真正的界面（中文菜单、分步提示）全部由主脚本提供。
+
 ## 方式一：本地运行（推荐，最稳）
 
 1. 下载 `UURemoteDisableUpdate.ps1`。
@@ -70,7 +74,7 @@ irm https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/uu.ps
 | 文件 | 大小 | SHA256 |
 | --- | --- | --- |
 | `UURemoteDisableUpdate.ps1` | 74,851 | `ACD3838F87511247671F6FD0EB0A4338F5E1484CDCCC01CEA6864A512F43BC85` |
-| `uu.ps1` | 4,078 | `CA2E341B30E7E9E59E92C2DA724553EFAEA633F502B9710538498BA842CA52ED` |
+| `uu.ps1` | 3,922 | `91FB31E308B69234F4A0A2D002AF875D91A5ACE6AFD0AEDD5161E56F7CFB9C72` |
 
 ```powershell
 $u = 'https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/UURemoteDisableUpdate.ps1'
