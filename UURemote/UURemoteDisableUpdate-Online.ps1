@@ -1,11 +1,11 @@
 # UU Remote - launch the update-disabler (MAS-style one-liner)
 #
-#   irm https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/uu.ps1 | iex
+#   irm https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/UURemoteDisableUpdate-Online.ps1 | iex
 #
 # This file is intentionally PURE ASCII and has NO BOM, so it works both as
 # "irm ... | iex" and as a saved .ps1 file (Windows PowerShell 5.1 reads
 # BOM-less files as ANSI; non-ASCII characters would be mangled and break parsing).
-# All Chinese UI text lives in UURemoteDisableUpdate.ps1, which is UTF-8 with BOM.
+# All Chinese UI text lives in UURemoteDisableUpdate-Local.ps1, which is UTF-8 with BOM.
 #
 # No param() block and no #Requires: both break when the text is piped to iex
 # after a leading BOM, and they are not needed here.
@@ -13,7 +13,7 @@
 $ErrorActionPreference = 'Stop'
 
 $Base = 'https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote'
-$Main = 'UURemoteDisableUpdate.ps1'
+$Main = 'UURemoteDisableUpdate-Local.ps1'
 
 function Show-Line {
     param([string]$Text, [string]$Color = 'Gray')

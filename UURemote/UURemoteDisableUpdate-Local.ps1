@@ -28,7 +28,7 @@
 
     使用方法：先正常安装官方 UU远程，然后右键本脚本 -> 以管理员身份运行。
     运行后进入交互菜单，选 1 一键禁用、选 2 一键恢复，全程分步提示，不需要记参数。
-    也可以用远程一键命令（见 Invoke-UURemote.ps1）。
+    也可以用远程一键命令（见 UURemoteDisableUpdate-Online.ps1）。
 
 .PARAMETER InstallDir
     手动指定安装目录（内含 GameViewer.exe）。不给则自动探测。
@@ -56,19 +56,19 @@
     结束后不等待回车（适合无人值守 / 计划任务 / 自动化测试）。
 
 .EXAMPLE
-    .\UURemoteDisableUpdate.ps1
+    .\UURemoteDisableUpdate-Local.ps1
     自动找目录 -> 分析并显示计划 -> 询问确认 -> 执行。
 
 .EXAMPLE
-    .\UURemoteDisableUpdate.ps1 -DryRun
+    .\UURemoteDisableUpdate-Local.ps1 -DryRun
     只看分析结果，不动文件、不询问。
 
 .EXAMPLE
-    .\UURemoteDisableUpdate.ps1 -Yes
+    .\UURemoteDisableUpdate-Local.ps1 -Yes
     看完计划后不再询问，直接执行。
 
 .EXAMPLE
-    .\UURemoteDisableUpdate.ps1 -Restore
+    .\UURemoteDisableUpdate-Local.ps1 -Restore
     用 .bak 还原成官方原版（同样先分析、再确认）。
 
 .NOTES
