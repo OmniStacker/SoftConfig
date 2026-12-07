@@ -55,10 +55,6 @@
 .PARAMETER NoPause
     结束后不等待回车（适合无人值守 / 计划任务 / 自动化测试）。
 
-.PARAMETER DisableSac
-    尝试直接改注册表关闭「智能应用控制」(Smart App Control)，不执行打补丁。
-    需要管理员权限；一般要重启后才真正生效；该功能关闭后无法再通过设置界面开启（只能重置系统）。
-
 .PARAMETER IgnoreSac
     跳过「智能应用控制」检查强行打补丁（开启 SAC 的机器上，打完客户端很可能无法启动）。
 
@@ -151,7 +147,6 @@ param(
     [switch]$AllowPartial,
     [switch]$SkipAdminCheck,
     [switch]$NoPause,
-    [switch]$DisableSac,
     [switch]$IgnoreSac
 )
 
@@ -226,44 +221,6 @@ function Get-SacState {
     return $res
 }
 
-function Disable-Sac {
-    # 尝试直接改注册表关闭 SAC。技术上可行，但：需要重启才生效、可能被系统还原、且不可逆。
-    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'
-    if (-not (Test-Path -LiteralPath $key)) {
-        Write-Fail '  本系统没有智能应用控制的策略键。'
-        return $false
-    }
-    $before = Get-SacState
-    if ($before.Level -eq 'Off') {
-        Write-Ok '  智能应用控制已经是关闭状态。'
-        return $true
-    }
-    if (-not (Test-Admin)) {
-        Write-Fail '  关闭智能应用控制需要管理员权限。'
-        return $false
-    }
-
-    Write-Note ('  当前状态：' + $before.Text)
-    try {
-        Set-ItemProperty -LiteralPath $key -Name 'VerifiedAndReputablePolicyState' -Value 0 -Type DWord -ErrorAction Stop
-    } catch {
-        Write-Fail ('  写入注册表失败：' + $_.Exception.Message)
-        Write-Note '  请改用设置界面关闭：设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制'
-        return $false
-    }
-
-    $after = Get-SacState
-    if ($after.Level -eq 'Off') {
-        Write-Ok '  注册表状态已改为「关闭」。'
-        Write-Warn '  一般需要重启系统后才真正生效，重启后请重新运行本脚本确认。'
-        Write-Warn '  注意：智能应用控制一旦关闭，无法再通过设置界面重新开启（只能重置系统）。'
-        return $true
-    }
-    Write-Warn ('  已写入，但读回状态仍是：' + $after.Text)
-    Write-Note '  可能被系统或安全软件立即还原，建议改用设置界面关闭。'
-    return $false
-}
-
 function Assert-SacOk {
     # 打补丁前的前置检查：返回 $true 表示可以继续
     $sac = Get-SacState
@@ -281,8 +238,6 @@ function Assert-SacOk {
     Write-Host '    关闭方法：' -ForegroundColor White
     Write-Host '      设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制 → 关闭' -ForegroundColor Gray
     Write-Host '    关闭后重新运行本脚本即可。' -ForegroundColor Gray
-    Write-Host ''
-    Write-Host '    （高级：用 -DisableSac 让脚本直接改注册表尝试关闭，需重启生效且不可逆）' -ForegroundColor DarkGray
     Write-Host ''
 
     if (-not $NoPause -and [Environment]::UserInteractive) {
@@ -1846,9 +1801,6 @@ function Show-Menu {
     if (-not $script:IsAdmin) {
         Write-Host "  5) 以管理员身份重新启动本工具" -ForegroundColor Yellow
     }
-    if ($script:SacState -and $script:SacState.Level -eq 'Enforce') {
-        Write-Host "  6) 检查 / 尝试关闭「智能应用控制」（关闭后才能打补丁）" -ForegroundColor Yellow
-    }
     Write-Host "  0) 退出" -ForegroundColor Gray
     Write-Host ("-" * 64) -ForegroundColor DarkGray
 }
@@ -1915,30 +1867,8 @@ function Invoke-MainMenu {
                     return 0
                 }
             }
-            '6' {
-                Write-Title "⑥ 智能应用控制"
-                $sac = Get-SacState
-                $script:SacState = $sac
-                Write-Note ("  当前状态：" + $sac.Text)
-                Write-Host ""
-                if ($sac.Level -eq 'Off') {
-                    Write-Ok "  已经是关闭状态，可以直接选 1) 打补丁。"
-                } else {
-                    Write-Warn "  关闭方法（推荐，官方途径）："
-                    Write-Note "    设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制 → 关闭"
-                    Write-Host ""
-                    Write-Warn "  也可以让本脚本直接改注册表尝试关闭（需重启生效，且不可逆）："
-                    if (-not (Confirm-Action -Question "  现在尝试改注册表关闭智能应用控制吗？")) {
-                        Write-Note "  已取消。"
-                    } else {
-                        [void](Disable-Sac)
-                    }
-                }
-                $script:SacState = Get-SacState
-                Wait-Continue
-            }
             default {
-                Write-Warn ("  无效输入：" + $choice + "  请输入 0 - 6")
+                Write-Warn ("  无效输入：" + $choice + "  请输入 0 - 5")
                 Start-Sleep -Milliseconds 700
             }
         }
@@ -2024,11 +1954,7 @@ function Invoke-BatchMode {
 
 $exitCode = 0
 try {
-    if ($DisableSac) {
-        Write-Title "关闭「智能应用控制」"
-        $ok = Disable-Sac
-        $exitCode = $(if ($ok) { 0 } else { 1 })
-    } elseif ($Yes -or $DryRun -or $Restore) {
+    if ($Yes -or $DryRun -or $Restore) {
         $exitCode = Invoke-BatchMode
     } else {
         $exitCode = Invoke-MainMenu
