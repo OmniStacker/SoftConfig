@@ -29,6 +29,18 @@
 > - 关闭「智能应用控制」**不影响** Defender 的病毒防护和实时保护，两者是独立功能；
 > - 公司/学校发放的电脑若该项是灰的、改不了，说明被组策略管控，需要管理员放开，否则本方案不可用。
 
+脚本也能帮你确认与关闭：
+
+```powershell
+# 只读取状态（0=关闭 1=开启会拦截 2=评估模式）
+Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState
+
+# 让脚本尝试直接改注册表关闭（需管理员；一般要重启才生效；不可逆）
+.\UURemoteDisableUpdate-Local.ps1 -DisableSac
+```
+
+菜单里也有对应入口：检测到 SAC 开启时，会多出一项 **`6) 检查 / 尝试关闭「智能应用控制」`**。
+
 ---
 
 ## 二、完整操作流程（按顺序做）
@@ -83,6 +95,7 @@ irm https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/UURem
   纯本地操作：不联网、不上传、只改动安装目录内 7 个文件
 ----------------------------------------------------------------
   权限：管理员
+  安全：智能应用控制 已关闭
   目录：C:\Program Files\Netease\GameViewer\bin
   状态：已禁用 0 个  ·  未处理 6 个  ·  无版本资源 1 个
 ----------------------------------------------------------------
@@ -93,6 +106,9 @@ irm https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/UURem
   0) 退出
 ----------------------------------------------------------------
 ```
+
+> 若脚本检测到智能应用控制处于**开启**状态，会在打补丁前直接拦下并给出手动关闭步骤，
+> 同时菜单里会多出一项 `6) 检查 / 尝试关闭「智能应用控制」`。想强行跳过检查可用 `-IgnoreSac`。
 
 选 `1`，脚本按 5 步走：
 
@@ -118,7 +134,7 @@ irm https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/UURem
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 「此应用的一部分已被阻止」 | 智能应用控制（SAC） | 回到第 1 步，确认已关闭；关闭后需重启客户端 |
+| 「此应用的一部分已被阻止」 | 智能应用控制（SAC） | 回第 1 步关闭；或用 `.\UURemoteDisableUpdate-Local.ps1 -DisableSac` 后重启 |
 | 「Windows 已保护你的电脑」 | SmartScreen | 点「更多信息 → 仍要运行」，或对文件执行 `Unblock-File` |
 | 「发现威胁，已删除/已隔离」 | Defender 判定为篡改签名 | 把安装目录加入排除项：`Add-MpPreference -ExclusionPath 'C:\Program Files\Netease\GameViewer'`（需管理员） |
 | 客户端启动又提示更新 | 装的是新版，或第 4 步选了「重启更新」 | 回到第 2、3 步，改装 ≤4.48.0 的旧版 |
@@ -158,7 +174,7 @@ Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name Verifi
 | 文件 | 大小 | SHA256 |
 | --- | --- | --- |
 | `UURemoteDisableUpdate-Online.ps1` | 3,960 | `4FB3A91E57AC65CDF6B58CCDD6317B5B2DC71C1CFE8332E33C095372B9541605` |
-| `UURemoteDisableUpdate-Local.ps1` | 74,888 | `48E9585C15255DFCF0ABC46E073DA2AD8ABC4C4B6A6A045C831ADBD68F2A61DA` |
+| `UURemoteDisableUpdate-Local.ps1` | 82,179 | `95BDD9CA91486EDE7B9CEFAD9A659E079184B5372167995E47B5A92B4624EFF5` |
 
 ```powershell
 $u = 'https://raw.githubusercontent.com/OmniStacker/SoftConfig/main/UURemote/UURemoteDisableUpdate-Local.ps1'
@@ -180,6 +196,8 @@ Invoke-WebRequest $u -OutFile $f
 | `-DryRun` | 只分析，不写文件、不询问 |
 | `-Yes` | 跳过交互确认，直接执行 |
 | `-Restore` | 直接执行"恢复官方原版" |
+| `-DisableSac` | 只尝试关闭「智能应用控制」（改注册表，需管理员与重启，不可逆），不执行打补丁 |
+| `-IgnoreSac` | 跳过智能应用控制检查强行打补丁（开启 SAC 的机器上客户端很可能起不来） |
 | `-AllowPartial` | 允许在目标文件不全的目录上继续（默认要求 7/7） |
 | `-InstallDir "路径"` | 指定安装目录，跳过自动探测 |
 | `-SkipAdminCheck` | 跳过管理员检查（仅测试用） |

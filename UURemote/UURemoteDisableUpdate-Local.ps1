@@ -55,6 +55,13 @@
 .PARAMETER NoPause
     结束后不等待回车（适合无人值守 / 计划任务 / 自动化测试）。
 
+.PARAMETER DisableSac
+    尝试直接改注册表关闭「智能应用控制」(Smart App Control)，不执行打补丁。
+    需要管理员权限；一般要重启后才真正生效；该功能关闭后无法再通过设置界面开启（只能重置系统）。
+
+.PARAMETER IgnoreSac
+    跳过「智能应用控制」检查强行打补丁（开启 SAC 的机器上，打完客户端很可能无法启动）。
+
 .EXAMPLE
     .\UURemoteDisableUpdate-Local.ps1
     自动找目录 -> 分析并显示计划 -> 询问确认 -> 执行。
@@ -143,7 +150,9 @@ param(
     [switch]$Yes,
     [switch]$AllowPartial,
     [switch]$SkipAdminCheck,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [switch]$DisableSac,
+    [switch]$IgnoreSac
 )
 
 $ErrorActionPreference = "Stop"
@@ -188,6 +197,102 @@ function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $pr = New-Object Security.Principal.WindowsPrincipal($id)
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# ---------------- 智能应用控制（Smart App Control） ----------------
+# 改了版本号的 exe 签名会失效，SAC 处于「开启」时客户端会被系统拦下
+# （提示「此应用的一部分已被阻止」），且 SAC 没有单程序白名单，只能整体关闭。
+function Get-SacState {
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'
+    $res = [pscustomobject]@{ State = $null; Level = 'NA'; Text = '不适用（本系统未提供智能应用控制）' }
+    if (-not (Test-Path -LiteralPath $key)) { return $res }
+
+    $v = $null
+    try { $v = (Get-ItemProperty -LiteralPath $key -Name 'VerifiedAndReputablePolicyState' -ErrorAction Stop).VerifiedAndReputablePolicyState } catch { $v = $null }
+    if ($null -eq $v) {
+        $res.Level = 'Unknown'
+        $res.Text = '未知（读不到状态值）'
+        return $res
+    }
+
+    $n = [int]$v
+    $res.State = $n
+    switch ($n) {
+        0 { $res.Level = 'Off';     $res.Text = '智能应用控制 已关闭' }
+        1 { $res.Level = 'Enforce'; $res.Text = '智能应用控制 开启（会拦截签名无效的程序）' }
+        2 { $res.Level = 'Eval';    $res.Text = '智能应用控制 评估模式（仅记录，暂不拦截）' }
+        default { $res.Level = 'Unknown'; $res.Text = "智能应用控制 状态未知（$n）" }
+    }
+    return $res
+}
+
+function Disable-Sac {
+    # 尝试直接改注册表关闭 SAC。技术上可行，但：需要重启才生效、可能被系统还原、且不可逆。
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'
+    if (-not (Test-Path -LiteralPath $key)) {
+        Write-Fail '  本系统没有智能应用控制的策略键。'
+        return $false
+    }
+    $before = Get-SacState
+    if ($before.Level -eq 'Off') {
+        Write-Ok '  智能应用控制已经是关闭状态。'
+        return $true
+    }
+    if (-not (Test-Admin)) {
+        Write-Fail '  关闭智能应用控制需要管理员权限。'
+        return $false
+    }
+
+    Write-Note ('  当前状态：' + $before.Text)
+    try {
+        Set-ItemProperty -LiteralPath $key -Name 'VerifiedAndReputablePolicyState' -Value 0 -Type DWord -ErrorAction Stop
+    } catch {
+        Write-Fail ('  写入注册表失败：' + $_.Exception.Message)
+        Write-Note '  请改用设置界面关闭：设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制'
+        return $false
+    }
+
+    $after = Get-SacState
+    if ($after.Level -eq 'Off') {
+        Write-Ok '  注册表状态已改为「关闭」。'
+        Write-Warn '  一般需要重启系统后才真正生效，重启后请重新运行本脚本确认。'
+        Write-Warn '  注意：智能应用控制一旦关闭，无法再通过设置界面重新开启（只能重置系统）。'
+        return $true
+    }
+    Write-Warn ('  已写入，但读回状态仍是：' + $after.Text)
+    Write-Note '  可能被系统或安全软件立即还原，建议改用设置界面关闭。'
+    return $false
+}
+
+function Assert-SacOk {
+    # 打补丁前的前置检查：返回 $true 表示可以继续
+    $sac = Get-SacState
+    $script:SacState = $sac
+    if ($sac.Level -ne 'Enforce') { return $true }
+    if ($IgnoreSac) {
+        Write-Warn '  已指定 -IgnoreSac，跳过智能应用控制检查（客户端可能无法启动）。'
+        return $true
+    }
+
+    Write-Host ''
+    Write-Host '  ✗ 检测到「智能应用控制」处于开启状态。' -ForegroundColor Red
+    Write-Host '    打完补丁后程序签名会失效，客户端启动时会被系统拦截，提示「此应用的一部分已被阻止」。' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '    关闭方法：' -ForegroundColor White
+    Write-Host '      设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制 → 关闭' -ForegroundColor Gray
+    Write-Host '    关闭后重新运行本脚本即可。' -ForegroundColor Gray
+    Write-Host ''
+    Write-Host '    （高级：用 -DisableSac 让脚本直接改注册表尝试关闭，需重启生效且不可逆）' -ForegroundColor DarkGray
+    Write-Host ''
+
+    if (-not $NoPause -and [Environment]::UserInteractive) {
+        $a = $null
+        try { $a = Read-Host '  现在打开「Windows 安全中心」吗？[y/N]' } catch { $a = 'n' }
+        if ("$a".Trim() -match '^[Yy]') {
+            try { Start-Process 'ms-settings:windowsdefender'; Write-Note '  已尝试打开设置界面。' } catch { Write-Warn '  打开设置失败，请手动打开。' }
+        }
+    }
+    return $false
 }
 
 function Join-Safe {
@@ -1487,6 +1592,8 @@ function Restart-Elevated {
 function Invoke-PatchFlow {
     Write-Title "① 一键禁用强制更新"
 
+    if (-not (Assert-SacOk)) { return }
+
     Write-Step "1/5" "定位 UU远程 安装目录"
     $dir = Get-WorkDir
     if (-not $dir) {
@@ -1702,6 +1809,17 @@ function Show-Header {
     }
     Write-Host ""
 
+    if ($script:SacState) {
+        Write-Host "  安全：" -NoNewline -ForegroundColor Gray
+        $color = "DarkGray"
+        switch ($script:SacState.Level) {
+            'Off'     { $color = "Green" }
+            'Enforce' { $color = "Red" }
+            'Eval'    { $color = "Yellow" }
+        }
+        Write-Host $script:SacState.Text -ForegroundColor $color
+    }
+
     Write-Host "  目录：" -NoNewline -ForegroundColor Gray
     if ($script:WorkDir) {
         Write-Host $script:WorkDir -ForegroundColor White
@@ -1728,12 +1846,16 @@ function Show-Menu {
     if (-not $script:IsAdmin) {
         Write-Host "  5) 以管理员身份重新启动本工具" -ForegroundColor Yellow
     }
+    if ($script:SacState -and $script:SacState.Level -eq 'Enforce') {
+        Write-Host "  6) 检查 / 尝试关闭「智能应用控制」（关闭后才能打补丁）" -ForegroundColor Yellow
+    }
     Write-Host "  0) 退出" -ForegroundColor Gray
     Write-Host ("-" * 64) -ForegroundColor DarkGray
 }
 
 function Invoke-MainMenu {
     $script:IsAdmin = Test-Admin
+    $script:SacState = Get-SacState
 
     # 显式指定的目录优先，不被自动探测覆盖
     if ($InstallDir) {
@@ -1793,8 +1915,30 @@ function Invoke-MainMenu {
                     return 0
                 }
             }
+            '6' {
+                Write-Title "⑥ 智能应用控制"
+                $sac = Get-SacState
+                $script:SacState = $sac
+                Write-Note ("  当前状态：" + $sac.Text)
+                Write-Host ""
+                if ($sac.Level -eq 'Off') {
+                    Write-Ok "  已经是关闭状态，可以直接选 1) 打补丁。"
+                } else {
+                    Write-Warn "  关闭方法（推荐，官方途径）："
+                    Write-Note "    设置 → 隐私和安全性 → Windows 安全中心 → 应用和浏览器控制 → 智能应用控制 → 关闭"
+                    Write-Host ""
+                    Write-Warn "  也可以让本脚本直接改注册表尝试关闭（需重启生效，且不可逆）："
+                    if (-not (Confirm-Action -Question "  现在尝试改注册表关闭智能应用控制吗？")) {
+                        Write-Note "  已取消。"
+                    } else {
+                        [void](Disable-Sac)
+                    }
+                }
+                $script:SacState = Get-SacState
+                Wait-Continue
+            }
             default {
-                Write-Warn ("  无效输入：" + $choice + "  请输入 0 - 5")
+                Write-Warn ("  无效输入：" + $choice + "  请输入 0 - 6")
                 Start-Sleep -Milliseconds 700
             }
         }
@@ -1805,6 +1949,12 @@ function Invoke-MainMenu {
 function Invoke-BatchMode {
     if (-not $SkipAdminCheck -and -not (Test-Admin)) {
         Write-Fail "请以管理员身份运行（右键 → 以管理员身份运行）。"
+        return 1
+    }
+
+    # 打补丁前先确认智能应用控制不会拦
+    if (-not (Assert-SacOk)) {
+        Write-Fail "已中止：请先关闭「智能应用控制」后重试（详见 README）。"
         return 1
     }
 
@@ -1874,7 +2024,11 @@ function Invoke-BatchMode {
 
 $exitCode = 0
 try {
-    if ($Yes -or $DryRun -or $Restore) {
+    if ($DisableSac) {
+        Write-Title "关闭「智能应用控制」"
+        $ok = Disable-Sac
+        $exitCode = $(if ($ok) { 0 } else { 1 })
+    } elseif ($Yes -or $DryRun -or $Restore) {
         $exitCode = Invoke-BatchMode
     } else {
         $exitCode = Invoke-MainMenu
